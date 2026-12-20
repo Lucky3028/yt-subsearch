@@ -1,6 +1,6 @@
 # 登録チャンネル内検索 Chrome 拡張 詳細設計
 
-- ステータス: レビュー用ドラフト（YouTubeチャンネル自動追従の技術検証待ち）
+- ステータス: レビュー用ドラフト（Personal モード作成者アカウント内でのYouTubeチャンネル自動追従の技術検証待ち）
 - 対象仕様: [01-spec.md](./01-spec.md)
 - 対象基本設計: [02-basic-design.md](./02-basic-design.md)
 
@@ -22,15 +22,15 @@
 1. YouTube ページで現在選択されているチャンネル。
 2. YouTube Data API を呼ぶ OAuth 認可主体がAPI上で参照するチャンネル。
 
-現行 Chrome Identity API の `account` 指定と `getAccounts()` が扱うのはGoogleアカウントであり、YouTubeチャンネルの選択を指定する項目ではない。`getAccounts()` は Dev チャネル限定で、アカウント指定を省くと Chrome プロフィールの Sync アカウント、または最初の Google ウェブアカウントが使われる。`getProfileUserInfo()` もプロフィールの主アカウントだけを返す。したがって、Googleアカウントが一致しただけではチャンネル一致とみなさず、安定版ChromeでOAuth主体がAPI上で参照するチャンネルを確認できる方法を検証する。
+現行 Chrome Identity API の `account` 指定と `getAccounts()` が扱うのはGoogleアカウントであり、YouTubeチャンネルの選択を指定する項目ではない。`getAccounts()` は Dev チャネル限定で、アカウント指定を省くと Chrome プロフィールの Sync アカウント、または最初の Google ウェブアカウントが使われる。`getProfileUserInfo()` もプロフィールの主アカウントだけを返す。さらに Personal モードのOAuthアプリを認可できるのはアプリ作成者のGoogleアカウントだけである。別のGoogleアカウントがYouTube上で選択された場合はフィルターを利用不可にし、以前の一覧を使わない。同じGoogleアカウント内で選択中チャンネルとOAuth主体がAPI上で参照するチャンネルを照合する方法は、引き続き技術検証が必要となる。
 
 検証候補は以下とする。
 
 - `chrome.identity.getAuthToken()` の認可結果と YouTube ページ側の選択チャンネルを照合する方式。同じGoogleアカウント内の複数チャンネルを個別に認可・検証できるか確認する。
-- `chrome.identity.launchWebAuthFlow()` を使った Google OAuth のアカウント選択方式。拡張機能の OAuth クライアント、PKCE、アカウント選択、トークンの再取得を Chrome 安定版で実証する。
+- `chrome.identity.launchWebAuthFlow()` を使う場合のOAuthクライアント、PKCE、トークン再取得方式。現行MVPはPersonal モードのため、別のGoogleアカウントを認可する用途には使わない。
 - YouTube のアカウント／チャンネル切り替えを検出するページ側アダプター。公開された安定 API がない場合は、DOM 変更を許容する保守境界とする。
 
-いずれもページ上の選択チャンネルとOAuth主体のAPI上のチャンネルが一意に一致した証拠を得られない場合は `CHANNEL_CONTEXT_UNRESOLVED` とし、検索結果を絞り込まない。単に同じGoogleアカウントが所有・管理するチャンネルの一覧に含まれるだけでは一致とみなさない。Cookie、OAuth トークン、非公開セッション値をページから読み取ってチャンネルを推定しない。検証で自動追従が成立しない場合は、MVP の受け入れ条件と対象範囲を改訂してから実装へ進む。
+いずれもページ上の選択チャンネルとOAuth主体のAPI上のチャンネルが一意に一致した証拠を得られない場合は `CHANNEL_CONTEXT_UNRESOLVED` とし、検索結果を絞り込まない。単に同じGoogleアカウントが所有・管理するチャンネルの一覧に含まれるだけでは一致とみなさない。Cookie、OAuth トークン、非公開セッション値をページから読み取ってチャンネルを推定しない。検証で同一Googleアカウント内のチャンネル自動追従が成立しない場合は、MVP の受け入れ条件と対象範囲を改訂してから実装へ進む。
 
 ### 1.3 API 制約
 
@@ -372,7 +372,7 @@ stateDiagram-v2
 ### 13.1 チャンネル認可
 
 1. Chrome Identity API標準フローで得た認可主体がAPI上で参照するYouTubeチャンネルを安定して確認できるか。
-2. 複数GoogleアカウントをYouTube上で切り替えたとき、選択中チャンネルを誤認せず検出できるか。
+2. YouTube上で別のGoogleアカウントへ切り替えたとき、Personal モードの制約を表示し、前のアカウントの一覧を使わずに利用不可状態へ移るか。
 3. `launchWebAuthFlow` のGoogle OAuth利用がChrome拡張の公開・個人利用条件、PKCE、redirect URI、トークン保管方針を満たすか。
 4. OAuth主体が選択中チャンネルに対応していると確認した場合、`subscriptions.list(mine=true)` がそのチャンネルの期待する登録一覧を返すか。
 5. 同一Googleアカウント内の複数YouTubeチャンネル／Brand Accountを個別に認可した場合、チャンネルごとの主体照合と登録一覧を分離できるか。
@@ -402,6 +402,7 @@ stateDiagram-v2
 - [YouTube Data API: channels.list](https://developers.google.com/youtube/data/reference/rest/v3/channels/list) — OAuth主体に対応するチャンネル情報の確認候補。選択中チャンネルとの一致を証明できるかは技術検証で判断する。
 - [YouTube Data API quota costs](https://developers.google.com/youtube/data/determine_quota_cost) — `subscriptions.list` の割当コスト。
 - [Google OAuth 2.0 for Web Server Applications](https://developers.google.com/identity/protocols/oauth2/web-server) — `prompt=select_account`、`login_hint` 等。拡張機能での利用可否を示す資料ではなく、候補フローのパラメーター確認用。
+- [Manage App Audience: Personal mode](https://support.google.com/cloud/answer/15549945?hl=en) — Personal モードではOAuthアプリ作成者のGoogleアカウントだけが認可できる。
 
 ## 15. 仕様との整合が必要な項目
 
