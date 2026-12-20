@@ -158,7 +158,7 @@ interface SubscriptionSnapshot {
 
 ## 4. メッセージ契約
 
-すべての要求に `requestId` を付ける。サービスワーカーは `sender.url` が対象拡張機能または `https://www.youtube.com/results` であることを確認する。PopupとContent Controllerからの要求にアクセストークンを含めない。OAuthトークンはサービスワーカーがIdentity APIから取得し、サービスワーカー内でYouTube Data APIへ使う。
+すべての要求に `requestId` を付ける。サービスワーカーは `sender.id` が自身の拡張機能IDと一致することを確認する。`sender.url` はURLとして解析し、拡張機能ページなら `chrome-extension:` のhostが自身の拡張機能IDと一致すること、コンテンツスクリプトなら `https:`、hostが `www.youtube.com`、pathnameが `/results` であることを確認する。検索クエリやhashは許可し、完全URL文字列の一致判定には使わない。それ以外の送信元は拒否する。PopupとContent Controllerからの要求にアクセストークンを含めない。OAuthトークンはサービスワーカーがIdentity APIから取得し、サービスワーカー内でYouTube Data APIへ使う。
 
 | 要求 | 送信元 | 内容 | 応答 |
 | --- | --- | --- | --- |
