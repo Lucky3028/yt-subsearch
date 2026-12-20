@@ -1,0 +1,410 @@
+# 登録チャンネル内検索 Chrome 拡張 詳細設計
+
+- ステータス: レビュー用ドラフト（アカウント自動追従の技術検証待ち）
+- 対象仕様: [01-spec.md](./01-spec.md) v1.1
+- 対象基本設計: [02-basic-design.md](./02-basic-design.md)
+- 更新日: 2026-12-20
+
+## 1. 設計の前提
+
+### 1.1 確定している方針
+
+- Manifest V3 で実装し、サービスワーカーを API 通信と認可処理の唯一の窓口にする。
+- コンテンツスクリプトは検索結果の DOM と画面内コントロールを扱う。OAuth トークンを受け取らない。
+- フィルターが有効な間は、登録一覧とカード判定がそろうまで対象カードを表示しない。
+- アカウントを特定できないときに前回のアカウントの登録一覧を使わない。
+- 失敗したページング結果を成功キャッシュとして保存しない。
+- 利用者データと検索語を拡張機能の外へ送信しない。
+
+### 1.2 詳細設計を止めている技術ゲート
+
+アカウント自動追従は仕様要件として維持する。実装方式は次の2つの値を安全に対応付けられるまで確定しない。
+
+1. YouTube ページで現在選択されている Google アカウントまたはチャンネル。
+2. YouTube Data API を呼ぶ OAuth 認可主体。
+
+現行 Chrome Identity API では、`getAuthToken` の `account` 指定に `AccountInfo` が必要だが、`getAccounts()` は Dev チャネル限定である。アカウント指定を省いた場合は Chrome プロフィールの Sync アカウント、または最初の Google ウェブアカウントが使われる。`getProfileUserInfo()` もプロフィールの主アカウントだけを返す。このため、安定版 Chrome の既定動作だけでは、YouTube の選択状態に合わせて複数アカウントを切り替えられるとは見なさない。
+
+検証候補は以下とする。
+
+- `chrome.identity.getAuthToken()` の認可結果と YouTube ページ側の選択状態を照合する方式。
+- `chrome.identity.launchWebAuthFlow()` を使った Google OAuth のアカウント選択方式。拡張機能の OAuth クライアント、PKCE、アカウント選択、トークンの再取得を Chrome 安定版で実証する。
+- YouTube のアカウント／チャンネル切り替えを検出するページ側アダプター。公開された安定 API がない場合は、DOM 変更を許容する保守境界とする。
+
+いずれも照合結果が曖昧なら `ACCOUNT_UNRESOLVED` とし、検索結果を絞り込まない。Cookie、OAuth トークン、非公開セッション値をページから読み取ってアカウントを推定しない。検証で自動追従が成立しない場合は、MVP の受け入れ条件と対象範囲を改訂してから実装へ進む。
+
+### 1.3 API 制約
+
+- `subscriptions.list` は1ページあたり最大50件。
+- `nextPageToken` がある間はページングする。現行リファレンスでは到達可能な結果は最大1,000件と記載されている。
+- 1,000件まで取得しても次ページが残る場合、一覧を不完全として扱いキャッシュを置き換えない。部分一覧で誤った除外をしないためである。
+- 既存の実測459件は10ページで取得できる件数である。APIの上限を超える登録数は別途仕様判断が必要になる。
+
+## 2. コンポーネント設計
+
+| コンポーネント | 入力 | 出力・責務 |
+| --- | --- | --- |
+| Popup UI | 利用者の認可・更新操作 | 認可開始、更新要求、現在状態の表示。検索カードには触れない。 |
+| Service Worker | Popup と Content Controller からのメッセージ | 認可、アカウント照合、APIページング、保存、状態応答。 |
+| Auth Provider | 対話認可または非対話トークン要求 | 一時的なアクセストークンと、検証可能な認可主体の識別情報。方式は技術ゲートで確定する。 |
+| Account Context Adapter | YouTube ページの表示状態 | 現在の選択アカウント／チャンネルの証拠と、変化通知。DOM の依存をここに閉じ込める。 |
+| Subscription API Client | アクセストークン、ページトークン | `subscriptions.list` のページングとレスポンス検証。 |
+| Subscription Repository | 確認済み account key、完全な一覧 | アカウント単位のスナップショット保存と鮮度判定。 |
+| Content Controller | URL、設定、アカウント状態、カード変更 | 初期化、SPA 遷移、カード再判定、UI 更新。 |
+| Search Results Adapter | YouTube の検索結果 DOM | カード境界、動画ID、チャンネルID、動画種別、解析失敗理由を返す。 |
+| Filter Bar | 設定と処理状態 | トグル、状態説明、更新操作、種類選択案内を Shadow DOM 内に描画する。 |
+
+### 2.1 サービスワーカーの内部境界
+
+```text
+Message Router
+  ├─ Auth Provider
+  ├─ Account Context Resolver
+  ├─ Subscription API Client
+  ├─ Subscription Repository
+  └─ Settings Repository
+```
+
+API クライアントは YouTube Data API の JSON と HTTP エラーを扱う。認可方式やページ DOM の詳細を持たせない。Repository は `chrome.storage.local` への読み書きだけを担当し、API通信を行わない。
+
+## 3. データモデル
+
+### 3.1 検索結果カード
+
+```ts
+type VideoKind = "video" | "short" | "live";
+type ParseFailure = "channel_id_missing" | "kind_unknown" | "card_structure_unknown";
+
+interface SearchCard {
+  key: string;                 // 動画ID。なければ現在のDOMノードに対する一時キー
+  element: HTMLElement;       // 非表示対象となる最小の安全なカード要素
+  channelId: string | null;
+  kind: VideoKind | null;
+  nonVideo: boolean;
+  failures: ParseFailure[];
+}
+```
+
+- 動画IDは重複処理抑制に使う。DOMノードの一時キーはページ内だけで有効とする。
+- ハンドルや表示名からチャンネルIDを推測しない。
+- チャンネル、再生リストなど動画以外と確定できた項目は `nonVideo=true` とする。
+- `channelId` または `kind` が不明な動画は該当する解析失敗を `failures` に加え、登録動画として表示しない。
+- 終了済みライブは `video`、配信中と配信予定は `live` に正規化する。
+
+### 3.2 設定
+
+```ts
+interface FilterSettings {
+  enabled: boolean;
+  types: {
+    video: boolean;
+    short: boolean;
+    live: boolean;
+  };
+  updatedAt: number;
+}
+```
+
+既定値は `enabled=true`、全種類 `true`。設定はアカウント間で共有する。種類別設定は全体フィルターをOFFにしても保持する。
+
+### 3.3 アカウント証明と登録一覧
+
+```ts
+interface AccountContext {
+  accountKey: string;          // 検証済みの主体から作るローカル識別子
+  youtubeChannelId?: string;   // 現在の選択チャンネルを識別できた場合
+  evidence: string;            // adapter/provider の方式識別子。秘密値は含めない
+  verifiedAt: number;
+}
+
+interface SubscriptionSnapshot {
+  accountKey: string;
+  channelIds: string[];
+  fetchedAt: number;
+  itemCount: number;
+  complete: true;
+}
+```
+
+- `accountKey` は選択中アカウントとOAuth主体の照合成功後にのみ発行する。生のメールアドレスやアクセストークンをキーにしない。
+- データベース内にOAuthアクセストークンを保存しない。必要な場合もプロバイダーから取得し、サービスワーカー内だけで短時間利用する。
+- スナップショットは `complete=true` のものだけ保存する。登録先チャンネルID以外のAPIフィールドは保存しない。
+
+### 3.4 `chrome.storage.local` の構成
+
+```json
+{
+  "schemaVersion": 3,
+  "settings": {
+    "enabled": true,
+    "types": { "video": true, "short": true, "live": true },
+    "updatedAt": 0
+  },
+  "accountBinding:<account-key>": {
+    "evidence": "<verified-provider-and-page-adapter>",
+    "youtubeChannelId": "UC...",
+    "verifiedAt": 0
+  },
+  "subscriptions:<account-key>": {
+    "accountKey": "<account-key>",
+    "channelIds": ["UC..."],
+    "fetchedAt": 0,
+    "itemCount": 459,
+    "complete": true
+  }
+}
+```
+
+実際の保存キーは `schemaVersion`、`settings`、`accountBinding:<account-key>`、`subscriptions:<account-key>` に分ける。登録一覧はアカウントごとに一つの値として保存し、ページ取得完了後の一回の `storage.local.set()` で置き換える。これにより設定更新と一覧更新が互いの値を上書きしない。
+
+`schemaVersion` が未知、または構造検証に失敗した場合、設定は既定値へ戻す。壊れた登録一覧とアカウント紐付けは有効扱いせず、認可または再取得を案内する。拡張機能のデータ以外を `storage.local` に置かない。
+
+## 4. メッセージ契約
+
+すべての要求に `requestId` を付ける。サービスワーカーは `sender.url` が対象拡張機能または `https://www.youtube.com/results` であることを確認する。コンテンツスクリプトからのメッセージにアクセストークンを含めない。
+
+| 要求 | 送信元 | 内容 | 応答 |
+| --- | --- | --- | --- |
+| `GET_PAGE_STATE` | Content Controller | 現在のページ証拠、設定要求 | 設定、照合状態、照合成功時のみ適用可能なチャンネルID集合、鮮度 |
+| `SAVE_SETTINGS` | Content Controller / Popup | 全体・種類別トグル値 | 保存済み設定とrevision |
+| `REFRESH_SUBSCRIPTIONS` | Content Controller / Popup | account key、対話認可を許すか | 更新状態、件数、取得日時 |
+| `AUTHORIZE_ACCOUNT` | Popup | 利用者が押した認可操作 | 認可と照合結果。曖昧なら `ACCOUNT_UNRESOLVED` |
+| `ACCOUNT_CONTEXT_CHANGED` | Content Controller | 新しいページ証拠 | 新しい判定状態。旧アカウントの一覧は返さない |
+| `STATE_CHANGED` | Service Worker | 設定revisionのみ | 全Content Controllerが自分のページ証拠で `GET_PAGE_STATE` を再取得 |
+
+Popup から `AUTHORIZE_ACCOUNT` を呼ぶときだけ対話認可を許可する。検索ページの読み込みやバックグラウンド更新は対話UIを起動しない。
+
+## 5. 起動・ページ遷移フロー
+
+### 5.1 検索結果ページの初期化
+
+1. コンテンツスクリプトが対象URLで起動し、Shadow DOM のフィルターバーを挿入する。
+2. `Account Context Adapter` が現在選択中アカウントの証拠を収集する。
+3. 検索結果領域を特定できたら、最初の走査が完了するまで領域に一時クラスを付けて描画を抑える。走査後はカード単位に切り替える。
+4. `GET_PAGE_STATE` で設定とアカウント照合状態を問い合わせる。
+5. アカウント、登録一覧、キャッシュ鮮度を確定した後、現在のカードを判定する。
+6. 新規カードは MutationObserver から同じ判定器へ渡す。
+
+初期化中や選択アカウントの照合中に、前回の一覧で判定してはならない。アカウント変更を検知したら表示中カードをいったん隠し、照合完了まで対象を切り替えない。
+
+### 5.2 SPA 検索遷移
+
+1. URL と YouTube のページ更新を監視する。
+2. 検索語または結果コンテナが変わったら、旧カードのDOM状態と空結果表示を破棄する。
+3. 現在のアカウント証拠を再取得する。検索語だけが変わり、アカウント証拠が同じと確認できた場合は同じスナップショットを使える。
+4. 新規カードを先頭から走査する。
+
+### 5.3 アカウント切り替え
+
+- Top bar／チャンネル選択の変更を adapter が検出したら、旧account keyでの判定を即時停止する。
+- 新しい証拠をService Workerへ送り、OAuth主体との対応を検証する。
+- 対応成功後だけ新しいaccount keyのスナップショットを適用する。
+- 未認可、複数候補、識別不能、検証エラーはすべて `ACCOUNT_UNRESOLVED` とする。
+- 切り替え前の一覧を使ったままにせず、状態欄に対象アカウントが確認できない旨を表示する。
+
+## 6. 登録一覧の更新
+
+### 6.1 取得アルゴリズム
+
+1. 選択中YouTubeアカウントとOAuth主体を照合して `accountKey` を確定する。
+2. 対象アカウントの既存スナップショットを読む。別キーのスナップショットは参照しない。
+3. `subscriptions.list?part=snippet&mine=true&maxResults=50` を呼ぶ。
+4. `items[].snippet.resourceId.channelId` の形式を検証し、重複を除いて一時配列に追加する。
+5. `nextPageToken` があれば同じ認可主体で次ページを取得する。
+6. 最終ページまで成功し、1,000件の取得制約にも抵触しなければ、新しい `SubscriptionSnapshot` をアカウント別の保存キーへ一度の `storage.local.set()` で置き換える。
+7. 途中失敗時は一時配列を破棄し、既存スナップショットを変更しない。
+
+### 6.2 更新タイミング
+
+- `fetchedAt` から7日未満: 取得済み一覧を利用し、更新しない。
+- 7日以上30日以内: 既存一覧で判定を開始し、サービスワーカーでバックグラウンド更新する。
+- 初回取得前または30日超: 完全な一覧を取得するまで、全体フィルターON時は動画カードを表示しない。
+- 利用者の手動更新: 取得中の重複要求を同じ処理に合流させる。
+- 取得成功: 取得日時を更新し、開いているページへ状態変更を通知する。各ページは自身の選択アカウント証拠で状態を再取得する。
+- 取得失敗: 30日以内の既存一覧があれば「古い一覧を利用中」として判定を続ける。なければ利用不可状態とする。
+
+### 6.3 同時更新とサービスワーカー停止
+
+- 実行中Promiseは `accountKey` ごとの single-flight Map で共有する。
+- サービスワーカー停止時に処理途中データは保存しない。次回要求で先頭から再取得する。
+- ページ取得の途中経過を永続化しない。ページトークンや部分一覧を次回セッションで再利用しない。
+- 更新結果通知には登録一覧やアカウントキーを含めない。開いている各Content Controllerは自身のページ証拠で状態を再取得する。
+
+### 6.4 API エラー処理
+
+| エラー | 処理 |
+| --- | --- |
+| 401 | 該当プロバイダーからアクセストークンを破棄し、1回だけ再取得して再試行。再失敗は認可要求状態。 |
+| 403 | スコープ不足、API設定、割当上限などとして表示。自動で連続再試行しない。 |
+| 429 / 5xx / 通信失敗 | 1回だけ待機後に再試行。失敗時は既存キャッシュの鮮度規則へ進む。 |
+| 不正レスポンス、チャンネルID欠落 | 更新を失敗扱いにし、部分データを保存しない。 |
+| 1,000件上限に到達し `nextPageToken` が残る | `SUBSCRIPTION_LIMIT_REACHED`。不完全一覧は使わない。 |
+
+## 7. 検索カードの解析と判定
+
+### 7.1 解析順序
+
+Search Results Adapter は検索結果の要素ごとに次の順で解析する。
+
+1. 既知の動画rendererまたはShorts rendererかを特定する。
+2. 最小の安全なカード境界を特定する。ページ全体や複数カードをまとめて隠さない。
+3. 動画IDを取得し、重複判定用 `key` を決める。
+4. 構造化されたrenderer内のチャンネルIDを取得する。必要なら `/channel/UC...` 形式のリンクも確認する。
+5. Shorts情報、配信中／配信予定バッジ、通常動画rendererを使って `kind` を決める。
+6. 必須値が欠けた場合、失敗理由を返す。タイトルや表示名による推測はしない。
+
+YouTube 内部renderer名、JSON配置、DOM selector は変更される前提でAdapter内に閉じ込める。初回対応するrenderer種別はDOM調査結果をもとに別途固定し、未知のrendererを通常動画とみなさない。
+
+### 7.2 判定規則
+
+```text
+if settings.enabled == false:
+    拡張機能が付けた非表示クラスを外して表示
+else if account context が unresolved:
+    全カードを非表示
+else if 有効な登録スナップショットがない:
+    全動画カードを非表示
+else if card.nonVideo:
+    非表示
+else if card.failures.length > 0:
+    非表示にし、failure別件数を加算
+else if settings.types[card.kind] == false:
+    非表示
+else:
+    channelId が snapshot.channelIds に含まれる場合だけ表示
+```
+
+全体フィルターOFFの間は、拡張機能が付けたクラスだけを除去する。YouTubeが付けた `hidden` 属性や `style` を変更・復元しない。
+
+### 7.3 0件表示と判定不能件数
+
+- 0件表示は、現在DOMに存在する判定可能なカードのうち表示対象が0件の場合に出す。
+- YouTubeの追加読み込みでカードが増えたら0件表示を再計算する。
+- YouTubeの全検索結果を取得しきったことを拡張機能は判定できないため、文言は「読み込み済みの結果に登録チャンネルの動画はありません」とする。
+- チャンネルID不明と種類不明を個別に集計し、対象0件と混同しない。
+- 件数は画面上で一意なカードキーが得られた項目のみ数える。
+
+## 8. 動的DOMの監視と表示制御
+
+- YouTube検索結果コンテナの追加・差し替えと、カード子要素の更新を MutationObserver で監視する。
+- 同じ動画IDのカードが再利用された場合は解析結果を更新し、非表示クラスを現在の判定結果に合わせる。
+- 1回のMutationObserver通知に大量の変更があっても、カード単位に重複処理をまとめる。
+- 拡張機能のCSSクラスは名前空間を付け、Shadow DOM内のフィルターバー用クラスとカード用クラスを分ける。
+- Observer自身が行うクラス変更で無限ループしないよう、拡張機能クラスだけの変更は解析対象外にする。
+- 結果コンテナが見つからない、カード境界がすべて不明などの場合は `PAGE_STRUCTURE_UNSUPPORTED` を表示し、正常に絞り込めた表示をしない。
+- ページ遷移時にobserver、カードMap、旧empty stateを破棄する。
+
+## 9. 画面状態と遷移
+
+```mermaid
+stateDiagram-v2
+  [*] --> Initializing
+  Initializing --> ResolvingAccount
+  ResolvingAccount --> AccountUnresolved: 不明・未認可・候補複数
+  ResolvingAccount --> LoadingSubscriptions: accountKey確定
+  LoadingSubscriptions --> Ready: 新規取得成功
+  LoadingSubscriptions --> ReadyStale: 30日以内のキャッシュあり
+  LoadingSubscriptions --> DataUnavailable: 有効な一覧なし
+  Ready --> ResolvingAccount: アカウント変更
+  ReadyStale --> ResolvingAccount: アカウント変更
+  Ready --> LoadingSubscriptions: 手動更新 / 7日経過
+  ReadyStale --> LoadingSubscriptions: 手動更新 / 7日経過
+  DataUnavailable --> LoadingSubscriptions: 再認可・再取得
+  AccountUnresolved --> ResolvingAccount: 選択状態更新・認可
+```
+
+| 状態 | カード表示 | 状態欄 |
+| --- | --- | --- |
+| `INITIALIZING` | 全体ONなら判定まで隠す | 登録一覧を確認中 |
+| `ACCOUNT_UNRESOLVED` | 隠す | 現在のYouTubeアカウントを確認できない。前の一覧は使わない |
+| `LOADING_SUBSCRIPTIONS` | 有効キャッシュがあればそれで判定。なければ隠す | 登録一覧を取得中 |
+| `READY` | 設定に従い表示 | 最終取得日時・件数 |
+| `READY_STALE` | キャッシュで判定 | 更新失敗と古い一覧であること |
+| `DATA_UNAVAILABLE` | 隠す | 登録一覧を利用できない理由と再試行操作 |
+| `PAGE_STRUCTURE_UNSUPPORTED` | 正常判定扱いしない | YouTubeの検索結果構造を解析できない |
+| 判定不能カードあり | 判定可能な登録動画のみ表示 | 不明理由と件数 |
+| 表示対象0件 | 対象カードなし | 読み込み済みの結果に該当動画なし |
+| 全種類OFF | 動画カードなし | 表示する種類を選択 |
+
+全体フィルターをOFFにすると、アカウント未解決や一覧取得失敗の状態でも全検索カードを戻す。状態欄には拡張機能が絞り込みを適用していないことを示す。
+
+## 10. 拡張機能UI
+
+### 10.1 検索ページのフィルターバー
+
+- 検索結果コンテナより前に一つだけ挿入する。
+- Shadow DOM 内に全体トグル、3種類のトグル、状態欄、更新操作を描画する。
+- Shadow host は検索欄やYouTubeの主要操作と重ならない位置に置く。
+- `aria-pressed` とラベルでトグル状態を読み上げ可能にする。
+- 更新操作は非対話更新のみを要求する。対話認可が必要ならPopupを開くよう案内する。
+
+### 10.2 Popup
+
+- 現在の認可先、YouTube選択状態との照合結果、取得日時、登録件数を表示する。
+- 対話認可ボタンは要求スコープと利用目的を同じ画面で説明する。
+- 認可時に選択アカウントを確認できない場合、保存一覧を作らず未解決理由を表示する。
+- Popupを開いたときだけ対話認可を開始する。
+
+## 11. Manifest と権限
+
+| 設定 | 用途 |
+| --- | --- |
+| `identity` | OAuth トークン取得 |
+| `storage` | 設定、照合情報、登録IDのローカル保存 |
+| `host_permissions: https://youtube.googleapis.com/*` | Service Worker からData APIへ通信 |
+| `content_scripts.matches: https://www.youtube.com/results*` | 検索結果ページだけでDOM処理 |
+| `oauth2.scopes` | `https://www.googleapis.com/auth/youtube.readonly` |
+
+`tabs`、`activeTab`、全YouTubeサイトへのhost permissionは追加しない。認可方式の技術検証で必要となるManifest項目が判明したら、その理由と権限範囲をレビューして反映する。
+
+## 12. ログとプライバシー
+
+- 検索語、動画ID、チャンネルID一覧、アクセストークンをログ出力しない。
+- エラー表示にOAuthレスポンス全文やトークンを含めない。
+- APIリクエストに検索語を含めず、`subscriptions.list` とアカウント確認に必要な要求だけを送る。
+- アカウント切り替え検知にCookieや認証ヘッダーを読み取らない。
+- Extension contextだけがアカウント照合情報と登録一覧を読む。Content Scriptへ渡す場合もカード照合に必要なchannel ID setと設定に限る。
+- 設定と登録一覧をChrome Syncや独自サーバーへ送らない。
+
+## 13. 技術検証計画と着手条件
+
+以下のすべてをChrome安定版で確認してからアカウント連動とカード判定を実装する。
+
+### 13.1 アカウント認可
+
+1. Chrome Identity API標準フローで得た認可主体を安定して識別できるか。
+2. 複数GoogleアカウントをYouTube上で切り替えたとき、選択主体を誤認せず検出できるか。
+3. `launchWebAuthFlow` のGoogle OAuth利用がChrome拡張の公開・個人利用条件、PKCE、redirect URI、トークン保管方針を満たすか。
+4. 認可主体から `subscriptions.list(mine=true)` が期待する登録一覧を返すか。
+5. 同一Googleアカウント内の複数YouTubeチャンネル／Brand Accountを切り替えた場合、どの主体の登録一覧が返るか。
+6. アカウントやチャンネルが一致しない、認可を取り消した、Chromeプロフィールが変更された場合に古い一覧を適用しないか。
+
+### 13.2 YouTube DOM
+
+1. 通常動画、Shorts、ライブ中、配信予定、終了済みライブのrendererとカード境界。
+2. channel IDが埋め込まれる箇所と、IDを取得できないケース。
+3. YouTube SPA遷移、スクロール追加読み込み、要素再利用、結果コンテナ差し替え。
+4. カード単位の非表示が隣接カードや操作UIを巻き込まないか。
+5. アカウント切り替え時にページ内で変わる表示と検出可能な信号。
+
+### 13.3 APIと保存
+
+1. `youtube.readonly` でsubscriptions全件取得できること。
+2. 1,000件境界と途中ページエラーで部分スナップショットを有効化しないこと。
+3. 401、403、429、通信切断時に古いキャッシュ規則どおり動作すること。
+4. Chrome Service Workerが処理中に停止しても、次の要求が完全取得から再開すること。
+
+着手判定は、アカウントの自動照合、対象カードの安定解析、失敗時の閉じた動作をすべて実証できた場合に行う。条件を満たさない場合は、仕様変更案と影響する受け入れ条件を先に提示する。
+
+## 14. 参照資料
+
+- [Chrome Identity API](https://developer.chrome.com/docs/extensions/reference/api/identity) — `getAuthToken`、`getAccounts`、`getProfileUserInfo`、`launchWebAuthFlow`。
+- [YouTube Data API: subscriptions.list](https://developers.google.com/youtube/data/reference/rest/v3/subscriptions/list) — `mine`、最大50件、ページング、到達可能件数。
+- [YouTube Data API quota costs](https://developers.google.com/youtube/data/determine_quota_cost) — `subscriptions.list` の割当コスト。
+- [Google OAuth 2.0 for Web Server Applications](https://developers.google.com/identity/protocols/oauth2/web-server) — `prompt=select_account`、`login_hint` 等。拡張機能での利用可否を示す資料ではなく、候補フローのパラメーター確認用。
+
+## 15. 仕様との整合が必要な項目
+
+1. 仕様は `nextPageToken` がなくなるまで全件取得するとしている。現行APIリファレンスには到達可能な結果が最大1,000件とあるため、それを超える登録数では本設計は不完全一覧を使わず、フィルターを利用不可にする。この境界を仕様と受け入れ条件に反映する必要がある。
+2. 仕様の0件表示は「登録チャンネルの検索結果はありません」としている。拡張機能は未読み込みの検索結果まで確認できないため、本設計では「読み込み済みの結果に登録チャンネルの動画はありません」とする案を置いた。正確な表示文言と受け入れ条件を合わせる必要がある。
+3. YouTube選択アカウントへの自動追従は、Chrome安定版上のOAuth主体とページ側アカウント証拠の照合を技術検証してから実装方式を確定する。
