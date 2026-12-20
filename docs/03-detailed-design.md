@@ -164,12 +164,13 @@ interface SubscriptionSnapshot {
 | --- | --- | --- | --- |
 | `GET_PAGE_STATE` | Content Controller | 選択中YouTubeチャンネルのページ証拠、設定要求 | 設定、チャンネル照合状態、照合成功時のみ適用可能な登録先チャンネルID集合、鮮度 |
 | `SAVE_SETTINGS` | Content Controller / Popup | 全体・種類別トグル値 | 保存済み設定とrevision |
-| `REFRESH_SUBSCRIPTIONS` | Content Controller / Popup | 選択中YouTubeチャンネルの証拠、対話認可を許すか | 更新状態、件数、取得日時 |
-| `AUTHORIZE_CHANNEL` | Popup | 利用者が押した認可操作と対象チャンネルのページ証拠 | 認可とチャンネル照合結果。曖昧なら `CHANNEL_CONTEXT_UNRESOLVED` |
+| `REFRESH_SUBSCRIPTIONS` | Content Controller / Popup | Content Controllerは選択中チャンネルの証拠と対話認可を許すかを送る。Popupは利用者の更新操作だけを送る | 更新状態、件数、取得日時 |
+| `AUTHORIZE_CHANNEL` | Popup | 利用者が押した認可操作 | 認可とチャンネル照合結果。曖昧なら `CHANNEL_CONTEXT_UNRESOLVED` |
+| `GET_CHANNEL_CONTEXT` | Service Worker → アクティブタブのContent Controller | `requestId` と現在のチャンネル証拠の要求 | チャンネル証拠または `CHANNEL_CONTEXT_UNRESOLVED` |
 | `CHANNEL_CONTEXT_CHANGED` | Content Controller | 新しい選択チャンネルのページ証拠 | 新しい判定状態。旧チャンネルの一覧は返さない |
 | `STATE_CHANGED` | Service Worker | 設定revisionのみ | 全Content Controllerが自分のページ証拠で `GET_PAGE_STATE` を再取得 |
 
-Popup から `AUTHORIZE_CHANNEL` を呼ぶときだけ対話認可を許可する。検索ページの読み込みやバックグラウンド更新は対話UIを起動しない。
+Popup から `AUTHORIZE_CHANNEL` を呼ぶときだけ対話認可を許可する。Popup 由来の認可・更新要求では、Service Worker が `chrome.tabs.query({active: true, lastFocusedWindow: true})` でアクティブタブIDを取得し、`chrome.tabs.sendMessage()` で Content Controller に `GET_CHANNEL_CONTEXT` を要求する。Content Controller はService Workerからの要求だけを受け、現在のチャンネル証拠または `CHANNEL_CONTEXT_UNRESOLVED` を返す。対象Content Controllerがない、または証拠を解決できない場合、認可・更新を開始しない。検索ページの読み込みやバックグラウンド更新は対話UIを起動しない。
 
 ## 5. 起動・ページ遷移フロー
 
@@ -339,7 +340,7 @@ stateDiagram-v2
 
 ### 10.2 Popup
 
-- 現在の認可先、YouTube選択状態との照合結果、取得日時、登録件数を表示する。
+- 現在の認可先、YouTube選択状態との照合結果、取得日時、登録件数を表示する。手動更新はアクティブな検索結果ページから選択チャンネル証拠を取得できる場合に限り、対象ページがない場合はページを開くよう案内する。
 - 対話認可ボタンは要求スコープと利用目的を同じ画面で説明する。
 - 認可時に選択中チャンネルとOAuth主体の対応を確認できない場合、保存一覧を作らず未解決理由を表示する。
 - Popupを開いたときだけ対話認可を開始する。
@@ -354,7 +355,7 @@ stateDiagram-v2
 | `content_scripts.matches: https://www.youtube.com/results*` | 検索結果ページだけでDOM処理 |
 | `oauth2.scopes` | `https://www.googleapis.com/auth/youtube.readonly` |
 
-`tabs`、`activeTab`、全YouTubeサイトへのhost permissionは追加しない。認可方式の技術検証で必要となるManifest項目が判明したら、その理由と権限範囲をレビューして反映する。
+`tabs`、`activeTab`、全YouTubeサイトへのhost permissionは追加しない。Service WorkerはアクティブタブIDの取得と、そのタブ上で動作中のContent Controllerへのメッセージ送信だけにTabs APIを使い、URL・タイトルを読み取らない。ChromeのTabs APIではURLなどの機密プロパティを読む場合に `tabs` または該当host permissionが必要だが、この設計ではそれらを要求しない。認可方式の技術検証で追加のManifest項目が必要と判明したら、その理由と権限範囲をレビューして反映する。
 
 ## 12. ログとプライバシー
 
@@ -398,6 +399,7 @@ stateDiagram-v2
 ## 14. 参照資料
 
 - [Chrome Identity API](https://developer.chrome.com/docs/extensions/reference/api/identity) — `getAuthToken`、`getAccounts`、`getProfileUserInfo`、`launchWebAuthFlow`。
+- [Chrome Tabs API](https://developer.chrome.com/docs/extensions/reference/api/tabs) — アクティブタブID取得と `tabs.sendMessage()`。URLなどの機密プロパティは読み取らない。
 - [YouTube Data API: subscriptions.list](https://developers.google.com/youtube/data/reference/rest/v3/subscriptions/list) — `mine`、最大50件、ページング、`pageInfo.totalResults`、到達可能件数。
 - [YouTube Data API: channels.list](https://developers.google.com/youtube/data/reference/rest/v3/channels/list) — OAuth主体に対応するチャンネル情報の確認候補。選択中チャンネルとの一致を証明できるかは技術検証で判断する。
 - [YouTube Data API quota costs](https://developers.google.com/youtube/data/determine_quota_cost) — `subscriptions.list` の割当コスト。
