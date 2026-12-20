@@ -175,25 +175,32 @@ SearchResultCard {
 
 ```json
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "settings": {
     "enabled": true,
     "types": {
       "video": true,
       "short": true,
       "live": true
-    }
+    },
+    "updatedAt": 0
   },
-  "subscriptionsByYoutubeChannelId": {
-    "UC...": {
-      "channelIds": ["UC..."],
-      "fetchedAt": 1797778800000
-    }
+  "channelBinding:UC...": {
+    "evidence": "<verified-provider-and-page-adapter>",
+    "verifiedAt": 0
+  },
+  "subscriptions:UC...": {
+    "youtubeChannelId": "UC...",
+    "channelIds": ["UC..."],
+    "fetchedAt": 0,
+    "itemCount": 459,
+    "complete": true
   }
 }
 ```
 
 - `channelIds` には判定に必要なチャンネルIDだけを保存する。
+- 保存キーは `schemaVersion`、`settings`、`channelBinding:<youtube-channel-id>`、`subscriptions:<youtube-channel-id>` に分ける。登録一覧はチャンネルIDごとに保存し、全ページ取得と件数照合が成功した場合だけ `complete: true` とする。
 - 登録一覧のキャッシュキーは、OAuth主体との一致を確認したYouTubeチャンネルIDとする。GoogleアカウントID、メールアドレス、アクセストークンをチャンネルIDの代用にしない。
 - OAuthアクセストークンは拡張機能独自のストレージへ保存せず、Chrome Identity APIのトークン管理に任せる。
 - 不明な `schemaVersion` または壊れたデータを読んだ場合は、設定を既定値に戻す。登録一覧を有効扱いせず、再取得を案内する。
