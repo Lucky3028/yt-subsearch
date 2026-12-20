@@ -208,10 +208,10 @@ Popup から `AUTHORIZE_CHANNEL` を呼ぶときだけ対話認可を許可す�
 2. 対象チャンネルIDの既存スナップショットを読む。同じGoogleアカウントでも別チャンネルIDのスナップショットは参照しない。
 3. 認可主体が選択中チャンネルに対応すると確認できた後、`subscriptions.list?part=snippet&mine=true&maxResults=50` を呼ぶ。
 4. 最初の応答から `pageInfo.totalResults` を取得する。値が欠落、不正、または1,000件超なら更新を失敗扱いにする。
-5. 各ページで `pageInfo.totalResults` が最初の応答と一致することを確認し、API項目数を数えながら `items[].snippet.resourceId.channelId` を検証して一時配列に追加する。
+5. 各ページで `pageInfo.totalResults` が最初の応答と一致することを確認し、API項目数を数えながら `items[].snippet.resourceId.channelId` を検証して一時集合に追加する。すでに含まれる登録先チャンネルIDが再度現れた場合は更新を失敗扱いにする。
 6. `nextPageToken` があれば同じ認可主体で次ページを取得する。
-7. `nextPageToken` がなく、取得したAPI項目数が `pageInfo.totalResults` と一致した場合だけ、新しい `SubscriptionSnapshot` をYouTubeチャンネル別の保存キーへ一度の `storage.local.set()` で置き換える。
-8. 途中失敗、総件数のページ間不一致、取得件数不一致、または1,000件上限では一時配列を破棄し、既存スナップショットを変更しない。
+7. `nextPageToken` がなく、取得したAPI項目数と重複を除いた登録先チャンネルID数の両方が `pageInfo.totalResults` と一致した場合だけ、新しい `SubscriptionSnapshot` をYouTubeチャンネル別の保存キーへ一度の `storage.local.set()` で置き換える。
+8. 途中失敗、総件数のページ間不一致、取得項目数または重複除去後のID数の不一致、登録先チャンネルIDの重複、または1,000件上限では一時集合を破棄し、既存スナップショットを変更しない。
 
 ### 6.2 更新タイミング
 
@@ -238,7 +238,8 @@ Popup から `AUTHORIZE_CHANNEL` を呼ぶときだけ対話認可を許可す�
 | 429 / 5xx / 通信失敗 | 1回だけ待機後に再試行。失敗時はOAuth認可とチャンネル照合を維持していることを確認し、既存キャッシュの鮮度規則へ進む。 |
 | 不正レスポンス、チャンネルID欠落 | 更新を失敗扱いにし、部分データを保存しない。 |
 | `pageInfo.totalResults` が1,000件を超える | `SUBSCRIPTION_LIMIT_REACHED`。部分一覧は使わず、既存キャッシュの鮮度規則へ進む。 |
-| ページ間で `pageInfo.totalResults` が変わる、または最終取得件数が総件数と一致しない | 不完全一覧として更新失敗扱いにし、既存キャッシュの鮮度規則へ進む。 |
+| ページ間で `pageInfo.totalResults` が変わる、または最終取得項目数・重複除去後のID数のいずれかが総件数と一致しない | 不完全一覧として更新失敗扱いにし、既存キャッシュの鮮度規則へ進む。 |
+| 取得ページ間で登録先チャンネルIDが重複する | 不完全一覧として更新失敗扱いにし、既存キャッシュの鮮度規則へ進む。 |
 
 ## 7. 検索カードの解析と判定
 
@@ -392,7 +393,7 @@ stateDiagram-v2
 ### 13.3 APIと保存
 
 1. `youtube.readonly` でsubscriptions全件取得できること。
-2. 1,000件境界と途中ページエラーで部分スナップショットを有効化しないこと。
+2. 1,000件境界、途中ページエラー、ページ間の登録先チャンネルID重複で部分スナップショットを有効化しないこと。
 3. 401、403、429、通信切断時に古いキャッシュ規則どおり動作すること。
 4. Chrome Service Workerが処理中に停止しても、次の要求が完全取得から再開すること。
 
