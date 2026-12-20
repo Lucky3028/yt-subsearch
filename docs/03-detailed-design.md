@@ -35,9 +35,9 @@
 ### 1.3 API 制約
 
 - `subscriptions.list` は1ページあたり最大50件。
-- `nextPageToken` がある間はページングする。現行リファレンスでは到達可能な結果は最大1,000件と記載されている。
-- 1,000件まで取得しても次ページが残る場合、一覧を不完全として扱いキャッシュを置き換えない。部分一覧で誤った除外をしないためである。
-- 既存の実測459件は10ページで取得できる件数である。APIの上限を超える登録数は別途仕様判断が必要になる。
+- 現行リファレンスでは `pageToken` で到達可能な結果は最大1,000件。各ページの `pageInfo.totalResults` が1,000件を超える場合、一覧取得を失敗扱いにする。
+- 各ページで `pageInfo.totalResults` が一致することを確認し、最終ページまで取得したAPI項目数と総件数が一致した場合だけ完全一覧とする。総件数不一致や1,000件上限ではキャッシュを置き換えない。
+- 既存の実測459件は10ページで取得できる件数である。
 
 ## 2. コンポーネント設計
 
@@ -206,10 +206,11 @@ Popup から `AUTHORIZE_CHANNEL` を呼ぶときだけ対話認可を許可す�
 1. ページ上の選択中YouTubeチャンネルとOAuth主体がAPI上で参照するチャンネルの一致を確認し、`youtubeChannelId` を確定する。
 2. 対象チャンネルIDの既存スナップショットを読む。同じGoogleアカウントでも別チャンネルIDのスナップショットは参照しない。
 3. 認可主体が選択中チャンネルに対応すると確認できた後、`subscriptions.list?part=snippet&mine=true&maxResults=50` を呼ぶ。
-4. `items[].snippet.resourceId.channelId` の形式を検証し、重複を除いて一時配列に追加する。
-5. `nextPageToken` があれば同じ認可主体で次ページを取得する。
-6. 最終ページまで成功し、1,000件の取得制約にも抵触しなければ、新しい `SubscriptionSnapshot` をYouTubeチャンネル別の保存キーへ一度の `storage.local.set()` で置き換える。
-7. 途中失敗時は一時配列を破棄し、既存スナップショットを変更しない。
+4. 最初の応答から `pageInfo.totalResults` を取得する。値が欠落、不正、または1,000件超なら更新を失敗扱いにする。
+5. 各ページで `pageInfo.totalResults` が最初の応答と一致することを確認し、API項目数を数えながら `items[].snippet.resourceId.channelId` を検証して一時配列に追加する。
+6. `nextPageToken` があれば同じ認可主体で次ページを取得する。
+7. `nextPageToken` がなく、取得したAPI項目数が `pageInfo.totalResults` と一致した場合だけ、新しい `SubscriptionSnapshot` をYouTubeチャンネル別の保存キーへ一度の `storage.local.set()` で置き換える。
+8. 途中失敗、総件数のページ間不一致、取得件数不一致、または1,000件上限では一時配列を破棄し、既存スナップショットを変更しない。
 
 ### 6.2 更新タイミング
 
@@ -235,7 +236,8 @@ Popup から `AUTHORIZE_CHANNEL` を呼ぶときだけ対話認可を許可す�
 | 403 | スコープ不足、API設定、割当上限などとして表示。自動で連続再試行しない。 |
 | 429 / 5xx / 通信失敗 | 1回だけ待機後に再試行。失敗時は既存キャッシュの鮮度規則へ進む。 |
 | 不正レスポンス、チャンネルID欠落 | 更新を失敗扱いにし、部分データを保存しない。 |
-| 1,000件上限に到達し `nextPageToken` が残る | `SUBSCRIPTION_LIMIT_REACHED`。不完全一覧は使わない。 |
+| `pageInfo.totalResults` が1,000件を超える | `SUBSCRIPTION_LIMIT_REACHED`。部分一覧は使わず、既存キャッシュの鮮度規則へ進む。 |
+| ページ間で `pageInfo.totalResults` が変わる、または最終取得件数が総件数と一致しない | 不完全一覧として更新失敗扱いにし、既存キャッシュの鮮度規則へ進む。 |
 
 ## 7. 検索カードの解析と判定
 
@@ -396,13 +398,12 @@ stateDiagram-v2
 ## 14. 参照資料
 
 - [Chrome Identity API](https://developer.chrome.com/docs/extensions/reference/api/identity) — `getAuthToken`、`getAccounts`、`getProfileUserInfo`、`launchWebAuthFlow`。
-- [YouTube Data API: subscriptions.list](https://developers.google.com/youtube/data/reference/rest/v3/subscriptions/list) — `mine`、最大50件、ページング、到達可能件数。
+- [YouTube Data API: subscriptions.list](https://developers.google.com/youtube/data/reference/rest/v3/subscriptions/list) — `mine`、最大50件、ページング、`pageInfo.totalResults`、到達可能件数。
 - [YouTube Data API: channels.list](https://developers.google.com/youtube/data/reference/rest/v3/channels/list) — OAuth主体に対応するチャンネル情報の確認候補。選択中チャンネルとの一致を証明できるかは技術検証で判断する。
 - [YouTube Data API quota costs](https://developers.google.com/youtube/data/determine_quota_cost) — `subscriptions.list` の割当コスト。
 - [Google OAuth 2.0 for Web Server Applications](https://developers.google.com/identity/protocols/oauth2/web-server) — `prompt=select_account`、`login_hint` 等。拡張機能での利用可否を示す資料ではなく、候補フローのパラメーター確認用。
 
 ## 15. 仕様との整合が必要な項目
 
-1. 仕様は `nextPageToken` がなくなるまで全件取得するとしている。現行APIリファレンスには到達可能な結果が最大1,000件とあるため、それを超える登録数では本設計は不完全一覧を使わず、フィルターを利用不可にする。この境界を仕様と受け入れ条件に反映する必要がある。
-2. 仕様の0件表示は「登録チャンネルの検索結果はありません」としている。拡張機能は未読み込みの検索結果まで確認できないため、本設計では「読み込み済みの結果に登録チャンネルの動画はありません」とする案を置いた。正確な表示文言と受け入れ条件を合わせる必要がある。
-3. YouTube選択チャンネルへの自動追従は、Chrome安定版上のOAuth主体とページ側チャンネル証拠の照合を技術検証してから実装方式を確定する。
+1. 仕様の0件表示は「登録チャンネルの検索結果はありません」としている。拡張機能は未読み込みの検索結果まで確認できないため、本設計では「読み込み済みの結果に登録チャンネルの動画はありません」とする案を置いた。正確な表示文言と受け入れ条件を合わせる必要がある。
+2. YouTube選択チャンネルへの自動追従は、Chrome安定版上のOAuth主体とページ側チャンネル証拠の照合を技術検証してから実装方式を確定する。
